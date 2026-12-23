@@ -8,7 +8,7 @@ Aplikasi klien **WhatsApp Desktop** yang ringan dan hemat RAM untuk distribusi L
 
 ## Fitur Utama
 
-- **Ringan & Hemat RAM:** Menggunakan engine WebKitGTK bawaan Linux tanpa membundel browser Chromium utuh.
+- **Ringan & Hemat RAM:** Menggunakan engine WebKitGTK bawaan Linux tanpa membundel browser Chromium utuh (ukuran installer hanya ~3.2 MB).
 - **Multi-Theme Switcher:** Pemilih tema langsung di pojok kiri bawah layar (Terang, Gelap, Nord Frost, Dracula, Sepia Hangat).
 - **Perlindungan Media & QR Code:** Filter tema dirancang agar tidak membalikkan warna foto, video, maupun QR Code saat login.
 - **Sesi Login Otomatis:** Cukup pindai QR Code sekali saat pertama kali membuka aplikasi.
@@ -17,19 +17,14 @@ Aplikasi klien **WhatsApp Desktop** yang ringan dan hemat RAM untuk distribusi L
 
 ## Cara Instalasi (Debian / Ubuntu / Linux Mint / Pop!_OS)
 
-### Opsi 1: Instal via Terminal
-Unduh paket `.deb` terbaru dari halaman [**Releases**](../../releases) lalu instal menggunakan `apt`:
+Jalankan dua perintah berikut di terminal untuk menambahkan repositori resmi dan menginstal aplikasi:
 
 ```bash
-wget https://github.com
-sudo apt update
-sudo apt install ./WhatsApp.Desktop_0.1.0_amd64.deb
+curl -1sLf "https://cloudsmith.io" | sudo -E bash
+sudo apt install whatsapp-desktop
 ```
 
-### Opsi 2: Instal via GUI (Klik Ganda)
-1. Buka halaman [**Releases**](../../releases) di repositori ini.
-2. Unduh file `WhatsApp.Desktop_0.1.0_amd64.deb`.
-3. Klik dua kali file `.deb` tersebut di File Manager untuk membukanya dengan **Software Install** / **GDebi**, lalu klik **Install**.
+Setelah terpasang, buka menu aplikasi (Application Launcher) dan cari **WhatsApp Desktop**.
 
 ---
 
@@ -39,6 +34,6 @@ sudo apt install ./WhatsApp.Desktop_0.1.0_amd64.deb
 sudo apt install -y libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev build-essential pkg-config libssl-dev
 cargo install tauri-cli --version "^2.0.0"
 git clone https://github.com
-cd wa-desktop
+cd wa_desktop
 cargo tauri build
 ```
