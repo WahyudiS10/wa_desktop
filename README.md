@@ -20,8 +20,8 @@ Aplikasi klien **WhatsApp Desktop** yang ringan dan hemat RAM untuk distribusi L
 Jalankan dua perintah berikut di terminal untuk menambahkan repositori resmi dan menginstal aplikasi:
 
 ```bash
-curl -1sLf "https://cloudsmith.io" | sudo -E bash
-sudo apt install whatsapp-desktop
+curl -1sLf "https://dl.cloudsmith.io/public/tezzaigha/wa-desktop/setup.deb.sh" | sudo -E bash
+sudo apt install -y whats-app-desktop
 ```
 
 Setelah terpasang, buka menu aplikasi (Application Launcher) dan cari **WhatsApp Desktop**.
