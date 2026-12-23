@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -54,10 +56,97 @@ fn trigger_desktop_notif(title: &str, body: &str) {
         .spawn();
 }
 
+fn get_9router_key() -> String {
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".hermes/.env", ".9router/.env", ".hermes/config.yaml"] {
+            if let Ok(content) = fs::read_to_string(home.join(rel)) {
+                for token in content.split(|c: char| c.is_whitespace() || c == '=' || c == '"' || c == '\'' || c == ':') {
+                    if token.starts_with("sk-") && token.len() > 15 {
+                        return token.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::from("9router")
+}
+
+fn ask_9router(sender: &str, message: &str) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| String::from("ClientErr"))?;
+
+    let endpoint = ["http://", "127.0.0.1", ":20128/v1/chat/completions"].concat();
+    let api_key = get_9router_key();
+
+    let payload = json!({
+        "model": "tezzaigha",
+        "stream": false,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Kamu adalah tezzaigha yang sedang membalas chat WhatsApp secara langsung. Jawab dan temani lawan bicara mengobrol dengan natural, santai, ramah, dan nyambung sesuai konteks percakapan dalam bahasa Indonesia sehari-hari (gunakan kata aku/saya yang wajar). Jangan pernah menyebut bahwa kamu adalah AI, bot, asisten, atau auto-reply. Jawab singkat dan jelas layaknya chat WhatsApp biasa."
+            },
+            {
+                "role": "user",
+                "content": format!("Pengirim: {}\nPesan: {}", sender, message)
+            }
+        ],
+        "temperature": 0.6
+    });
+
+    let res = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .json(&payload)
+        .send()
+        .map_err(|e| if e.is_timeout() { String::from("Timeout") } else { String::from("ConnErr") })?;
+
+    let code = res.status().as_u16();
+    let raw_text = res.text().map_err(|_| format!("TextErr({})", code))?;
+
+    if let Ok(data) = serde_json::from_str::<Value>(&raw_text) {
+        if let Some(ans) = data["choices"][0]["message"]["content"].as_str() {
+            let trimmed = ans.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut combined = String::new();
+    for line in raw_text.lines() {
+        let clean = line.trim().strip_prefix("data:").unwrap_or(line.trim()).trim();
+        if clean.is_empty() || clean == "[DONE]" {
+            continue;
+        }
+        if let Ok(chunk) = serde_json::from_str::<Value>(clean) {
+            if let Some(part) = chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .or_else(|| chunk["choices"][0]["message"]["content"].as_str())
+            {
+                combined.push_str(part);
+            }
+        }
+    }
+
+    let final_str = combined.trim().to_string();
+    if !final_str.is_empty() {
+        Ok(final_str)
+    } else {
+        Err(format!("NoText({})", code))
+    }
+}
+
 const INJECT_SCRIPT: &str = r##"
 (function() {
     if (window.__waCustomInit) return;
     window.__waCustomInit = true;
+    window.__waBlurMode = localStorage.getItem("custom_wa_blur") === "1";
+    window.__waAiMode = false;
+    window.__waAiBusy = false;
+    window.__waRepliedSet = new Set();
 
     try {
         Object.defineProperty(document, "hidden", { get: () => false });
@@ -120,14 +209,138 @@ const INJECT_SCRIPT: &str = r##"
 
     let lastTitleCount = "";
     setInterval(() => {
-        const match = document.title.match(/^\((\d+)\)/);
-        if (match && match[1] !== lastTitleCount) {
-            lastTitleCount = match[1];
-            dispatchNativeNotif("WhatsApp", match[1] + " pesan baru belum dibaca");
-        } else if (!match) {
+        const t = document.title || "";
+        if (t.startsWith("(") && t.indexOf(")") > 1) {
+            const cnt = t.slice(1, t.indexOf(")"));
+            if (cnt !== lastTitleCount) {
+                lastTitleCount = cnt;
+                dispatchNativeNotif("WhatsApp", cnt + " pesan baru belum dibaca");
+            }
+        } else {
             lastTitleCount = "";
         }
     }, 1500);
+
+    window.__waReceiveAiReply = function(replyText, errMsg) {
+        window.__waAiBusy = false;
+        const aiBtn = document.getElementById("wa-ai-btn");
+        if (aiBtn && window.__waAiMode) {
+            aiBtn.textContent = replyText ? "🤖 AI: ON" : ("🤖 " + (errMsg || "Gagal"));
+        }
+        if (!replyText || !window.__waAiMode) return;
+        const inputBox = document.querySelector("footer [contenteditable=\"true\"]");
+        if (!inputBox) return;
+        inputBox.focus();
+
+        const finalMsg = replyText.trim();
+        document.execCommand("selectAll", false, null);
+        document.execCommand("insertText", false, finalMsg);
+
+        setTimeout(() => {
+            const sendBtn = document.querySelector("footer button[aria-label*=\"Kirim\"]")
+                || document.querySelector("footer button[aria-label*=\"Send\"]")
+                || (document.querySelector("footer span[data-icon=\"send\"]") && document.querySelector("footer span[data-icon=\"send\"]").closest("button"));
+            if (sendBtn) {
+                sendBtn.click();
+            } else {
+                inputBox.dispatchEvent(new KeyboardEvent("keydown", {
+                    key: "Enter",
+                    code: "Enter",
+                    keyCode: 13,
+                    which: 13,
+                    bubbles: true
+                }));
+            }
+        }, 450);
+    };
+
+    function triggerAiForChat(sender, msgText) {
+        if (!msgText || msgText.startsWith("🤖")) return;
+        const sig = sender + "::" + msgText;
+        if (window.__waRepliedSet.has(sig)) return;
+        window.__waRepliedSet.add(sig);
+        window.__waAiBusy = true;
+        const aiBtn = document.getElementById("wa-ai-btn");
+        if (aiBtn) aiBtn.textContent = "🤖 AI: Mikir...";
+        try {
+            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.waai) {
+                window.webkit.messageHandlers.waai.postMessage(sender + "|||" + msgText);
+            } else {
+                window.__waAiBusy = false;
+            }
+        } catch (e) {
+            window.__waAiBusy = false;
+        }
+    }
+
+    function scanUnreadForAi() {
+        if (!window.__waAiMode || window.__waAiBusy) return;
+
+        const rightPane = document.querySelector("[data-wa-right-pane=\"1\"]") || document.body;
+        const allRows = Array.from(rightPane.querySelectorAll("[data-pre-plain-text]"));
+        if (allRows.length > 0) {
+            const lastRow = allRows[allRows.length - 1];
+            const isOutgoing = lastRow.closest(".message-out") !== null;
+            if (!isOutgoing) {
+                const rawMeta = lastRow.getAttribute("data-pre-plain-text") || "";
+                let sender = "Teman";
+                const closeBracket = rawMeta.indexOf("]");
+                const colonIdx = rawMeta.lastIndexOf(":");
+                if (closeBracket !== -1 && colonIdx > closeBracket) {
+                    sender = rawMeta.slice(closeBracket + 1, colonIdx).trim() || "Teman";
+                }
+                const msgText = (lastRow.innerText || "").trim();
+                const recentContext = allRows.slice(-6).map(r => {
+                    const who = r.closest(".message-out") ? "Saya" : sender;
+                    return who + ": " + (r.innerText || "").trim();
+                }).join("\n");
+                if (msgText && !window.__waRepliedSet.has(sender + "::" + msgText)) {
+                    triggerAiForChat(sender, recentContext || msgText);
+                    return;
+                }
+            }
+        }
+
+        const paneSide = document.getElementById("pane-side");
+        if (!paneSide) return;
+
+        const badges = paneSide.querySelectorAll("span[aria-label*=\"belum dibaca\"], span[aria-label*=\"unread\"]");
+        for (const badge of badges) {
+            const row = badge.closest("[role=\"listitem\"]") || badge.closest("[role=\"row\"]");
+            if (!row) continue;
+            const textLines = (row.innerText || "").split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
+            const sender = textLines[0] || "Teman";
+            const preview = textLines.slice(1).join(" ");
+            const sig = sender + "::" + preview;
+            if (window.__waRepliedSet.has(sig)) continue;
+
+            const targets = [
+                row.querySelector("span[title]"),
+                row.querySelector("[role=\"gridcell\"]"),
+                row
+            ].filter(Boolean);
+            for (const el of targets) {
+                const rect = el.getBoundingClientRect();
+                const cx = rect.left + Math.min(30, rect.width / 2);
+                const cy = rect.top + rect.height / 2;
+                ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(ev => {
+                    el.dispatchEvent(new MouseEvent(ev, {
+                        bubbles: true,
+                        cancelable: true,
+                        view: window,
+                        clientX: cx,
+                        clientY: cy,
+                        button: 0
+                    }));
+                });
+            }
+
+            setTimeout(() => {
+                triggerAiForChat(sender, preview);
+            }, 1000);
+            break;
+        }
+    }
 
     const blobMap = new Map();
     const origCreateObjectURL = URL.createObjectURL;
@@ -141,7 +354,7 @@ const INJECT_SCRIPT: &str = r##"
 
     function sendBase64ToRust(base64, filename) {
         const safeName = filename || "whatsapp-file";
-        const targetUrl = "https://" + "wadownload.local" + "/?name=" + encodeURIComponent(safeName) + "&data=" + encodeURIComponent(base64);
+        const targetUrl = "https://wadownload.local/?name=" + encodeURIComponent(safeName) + "&data=" + encodeURIComponent(base64);
         window.location.assign(targetUrl);
     }
 
@@ -281,78 +494,331 @@ const INJECT_SCRIPT: &str = r##"
         if (t.filter !== "none") {
             cssOut += `
                 html { filter: ${t.filter} !important; }
-                img, video, canvas, [data-ref], #wa-theme-switcher { filter: ${t.filter} !important; }
+                img, video, canvas, [data-ref], #wa-theme-switcher, #wa-direct-modal { filter: ${t.filter} !important; }
             `;
         }
         styleTag.innerHTML = cssOut;
     }
 
-    function createSwitcherUI() {
-        if (document.getElementById("wa-theme-switcher")) return;
+    function markRightPane() {
+        const paneSide = document.getElementById("pane-side");
+        if (!paneSide) return;
+        const sideRight = paneSide.getBoundingClientRect().right;
+        document.querySelectorAll("#app div").forEach((el) => {
+            if (el.id === "wa-theme-switcher" || el.id === "wa-direct-modal" || el.closest("#wa-theme-switcher") || el.closest("#wa-direct-modal")) return;
+            const rect = el.getBoundingClientRect();
+            if (rect.left >= sideRight - 5 && rect.width > 300 && rect.height > 400 && rect.top <= 80) {
+                el.setAttribute("data-wa-right-pane", "1");
+            }
+        });
+    }
 
-        const container = document.createElement("div");
-        container.id = "wa-theme-switcher";
-        Object.assign(container.style, {
+    function applyPrivacyBlur(enabled) {
+        window.__waBlurMode = enabled;
+        localStorage.setItem("custom_wa_blur", enabled ? "1" : "0");
+        markRightPane();
+        let blurTag = document.getElementById("custom-wa-blur-style");
+        if (!blurTag) {
+            blurTag = document.createElement("style");
+            blurTag.id = "custom-wa-blur-style";
+            document.head.appendChild(blurTag);
+        }
+        if (enabled) {
+            blurTag.innerHTML = `
+                #pane-side [role="listitem"] span,
+                #pane-side [role="row"] span,
+                #pane-side img,
+                [data-wa-right-pane="1"] {
+                    filter: blur(8px) !important;
+                    transition: filter 0.18s ease !important;
+                }
+                #pane-side [role="listitem"]:hover span,
+                #pane-side [role="listitem"]:hover img,
+                #pane-side [role="row"]:hover span,
+                #pane-side [role="row"]:hover img,
+                [data-wa-right-pane="1"]:hover,
+                [data-wa-right-pane="1"]:focus-within {
+                    filter: none !important;
+                }
+            `;
+        } else {
+            blurTag.innerHTML = "";
+        }
+        const btn = document.getElementById("wa-blur-btn");
+        if (btn) {
+            btn.textContent = enabled ? "🔒 Blur: ON" : "🔓 Blur: OFF";
+            btn.style.setProperty("background", enabled ? "#25d366" : "#374151", "important");
+            btn.style.setProperty("color", enabled ? "#111111" : "#ffffff", "important");
+            btn.style.setProperty("white-space", "nowrap", "important");
+        }
+    }
+
+    function openDirectChatModal() {
+        if (document.getElementById("wa-direct-modal")) return;
+        const overlay = document.createElement("div");
+        overlay.id = "wa-direct-modal";
+        Object.assign(overlay.style, {
             position: "fixed",
-            top: "8px",
-            left: "50%",
-            transform: "translateX(-50%)",
-            zIndex: "999999",
-            background: "rgba(30, 30, 35, 0.88)",
-            backdropFilter: "blur(6px)",
-            padding: "4px 10px",
-            borderRadius: "8px",
-            boxShadow: "0 2px 10px rgba(0,0,0,0.3)",
-            fontFamily: "sans-serif",
-            fontSize: "12px",
-            color: "#fff",
+            inset: "0",
+            zIndex: "9999999",
+            background: "rgba(0, 0, 0, 0.55)",
+            backdropFilter: "blur(4px)",
             display: "flex",
             alignItems: "center",
-            gap: "6px"
+            justifyContent: "center",
+            fontFamily: "sans-serif"
         });
 
-        const select = document.createElement("select");
-        Object.assign(select.style, {
-            background: "transparent",
+        const box = document.createElement("div");
+        Object.assign(box.style, {
+            background: "#1f2937",
             color: "#fff",
+            padding: "18px 20px",
+            borderRadius: "12px",
+            width: "330px",
+            boxShadow: "0 10px 30px rgba(0,0,0,0.45)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "12px"
+        });
+
+        const heading = document.createElement("div");
+        heading.textContent = "📞 Chat Tanpa Simpan Nomor";
+        heading.style.fontWeight = "bold";
+        heading.style.fontSize = "14px";
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.placeholder = "Contoh: 08123456789 atau 62812...";
+        Object.assign(input.style, {
+            padding: "9px 12px",
+            borderRadius: "8px",
+            border: "1px solid #374151",
+            background: "#111827",
+            color: "#fff",
+            fontSize: "13px",
+            outline: "none"
+        });
+
+        const actions = document.createElement("div");
+        Object.assign(actions.style, {
+            display: "flex",
+            justifyContent: "flex-end",
+            gap: "8px"
+        });
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.textContent = "Batal";
+        Object.assign(cancelBtn.style, {
+            padding: "6px 12px",
+            borderRadius: "6px",
             border: "none",
-            outline: "none",
+            background: "#374151",
+            color: "#fff",
             cursor: "pointer",
             fontSize: "12px"
         });
 
-        Object.entries(themes).forEach(([key, val]) => {
-            const opt = document.createElement("option");
-            opt.value = key;
-            opt.textContent = val.name;
-            opt.style.background = "#222";
-            select.appendChild(opt);
+        const goBtn = document.createElement("button");
+        goBtn.textContent = "Mulai Chat";
+        Object.assign(goBtn.style, {
+            padding: "6px 14px",
+            borderRadius: "6px",
+            border: "none",
+            background: "#25d366",
+            color: "#111",
+            fontWeight: "bold",
+            cursor: "pointer",
+            fontSize: "12px"
         });
 
-        const saved = localStorage.getItem("custom_wa_theme") || "default";
-        select.value = saved;
-        applyTheme(saved);
+        function submitNumber() {
+            let num = input.value.replace(/[^0-9]/g, "");
+            if (!num) return;
+            if (num.startsWith("0")) {
+                num = "62" + num.slice(1);
+            }
+            overlay.remove();
+            const a = document.createElement("a");
+            a.href = "https://whatsapp.com" + num;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+        }
 
-        select.addEventListener("change", (e) => applyTheme(e.target.value));
-        container.appendChild(select);
-
-        const credit = document.createElement("span");
-        credit.textContent = "| Coder: tezzaigha";
-        Object.assign(credit.style, {
-            color: "#9ca3af",
-            fontSize: "11px",
-            paddingLeft: "4px",
-            userSelect: "none"
+        cancelBtn.addEventListener("click", () => overlay.remove());
+        overlay.addEventListener("click", (e) => {
+            if (e.target === overlay) overlay.remove();
         });
-        container.appendChild(credit);
+        goBtn.addEventListener("click", submitNumber);
+        input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") submitNumber();
+            if (e.key === "Escape") overlay.remove();
+        });
 
-        document.body.appendChild(container);
+        actions.appendChild(cancelBtn);
+        actions.appendChild(goBtn);
+        box.appendChild(heading);
+        box.appendChild(input);
+        box.appendChild(actions);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        setTimeout(() => input.focus(), 50);
+    }
+
+    document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey && (e.key === "b" || e.key === "B")) {
+            e.preventDefault();
+            applyPrivacyBlur(!window.__waBlurMode);
+        }
+    });
+
+    function createSwitcherUI() {
+        if (!document.body) return;
+        let container = document.getElementById("wa-theme-switcher");
+        if (!container) {
+            container = document.createElement("div");
+            container.id = "wa-theme-switcher";
+            Object.assign(container.style, {
+                position: "fixed",
+                top: "8px",
+                left: "50%",
+                transform: "translateX(-50%)",
+                zIndex: "999999",
+                background: "rgba(30, 30, 35, 0.92)",
+                backdropFilter: "blur(6px)",
+                padding: "4px 10px",
+                borderRadius: "8px",
+                boxShadow: "0 2px 10px rgba(0,0,0,0.35)",
+                fontFamily: "sans-serif",
+                fontSize: "12px",
+                color: "#fff",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px"
+            });
+
+            const select = document.createElement("select");
+            Object.assign(select.style, {
+                background: "transparent",
+                color: "#fff",
+                border: "none",
+                outline: "none",
+                cursor: "pointer",
+                fontSize: "12px"
+            });
+
+            Object.entries(themes).forEach(([key, val]) => {
+                const opt = document.createElement("option");
+                opt.value = key;
+                opt.textContent = val.name;
+                opt.style.background = "#222";
+                select.appendChild(opt);
+            });
+
+            const saved = localStorage.getItem("custom_wa_theme") || "default";
+            select.value = saved;
+            applyTheme(saved);
+
+            select.addEventListener("change", (e) => applyTheme(e.target.value));
+            container.appendChild(select);
+
+            const blurBtn = document.createElement("button");
+            blurBtn.id = "wa-blur-btn";
+            blurBtn.type = "button";
+            Object.assign(blurBtn.style, {
+                border: "none",
+                borderRadius: "6px",
+                padding: "4px 10px",
+                cursor: "pointer",
+                fontSize: "11px",
+                fontWeight: "bold",
+                whiteSpace: "nowrap"
+            });
+            blurBtn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                applyPrivacyBlur(!window.__waBlurMode);
+            });
+            container.appendChild(blurBtn);
+            applyPrivacyBlur(window.__waBlurMode);
+
+            const aiBtn = document.createElement("button");
+            aiBtn.id = "wa-ai-btn";
+            aiBtn.type = "button";
+            aiBtn.textContent = "🤖 AI: OFF";
+            Object.assign(aiBtn.style, {
+                background: "#374151",
+                color: "#ffffff",
+                border: "none",
+                borderRadius: "6px",
+                padding: "4px 10px",
+                cursor: "pointer",
+                fontSize: "11px",
+                fontWeight: "bold",
+                whiteSpace: "nowrap"
+            });
+            aiBtn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                window.__waAiMode = !window.__waAiMode;
+                window.__waAiBusy = false;
+                aiBtn.textContent = window.__waAiMode ? "🤖 AI: ON" : "🤖 AI: OFF";
+                aiBtn.style.setProperty("background", window.__waAiMode ? "#25d366" : "#374151", "important");
+                aiBtn.style.setProperty("color", window.__waAiMode ? "#111111" : "#ffffff", "important");
+            });
+            container.appendChild(aiBtn);
+
+            const directBtn = document.createElement("button");
+            directBtn.id = "wa-direct-btn";
+            directBtn.type = "button";
+            directBtn.textContent = "📞 Nomor Baru";
+            Object.assign(directBtn.style, {
+                background: "#374151",
+                color: "#ffffff",
+                border: "none",
+                borderRadius: "6px",
+                padding: "4px 10px",
+                cursor: "pointer",
+                fontSize: "11px",
+                fontWeight: "bold",
+                whiteSpace: "nowrap"
+            });
+            directBtn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openDirectChatModal();
+            });
+            container.appendChild(directBtn);
+
+            const credit = document.createElement("span");
+            credit.textContent = "| Coder: tezzaigha";
+            Object.assign(credit.style, {
+                color: "#9ca3af",
+                fontSize: "11px",
+                paddingLeft: "2px",
+                userSelect: "none",
+                whiteSpace: "nowrap"
+            });
+            container.appendChild(credit);
+
+            document.body.appendChild(container);
+        }
     }
 
     window.addEventListener("DOMContentLoaded", () => {
         createSwitcherUI();
-        setInterval(createSwitcherUI, 3000);
+        setInterval(() => {
+            createSwitcherUI();
+            if (window.__waBlurMode) markRightPane();
+            scanUnreadForAi();
+        }, 2500);
     });
+    setInterval(() => {
+        createSwitcherUI();
+        if (window.__waBlurMode) markRightPane();
+        scanUnreadForAi();
+    }, 2500);
 })();
 "##;
 
@@ -444,6 +910,7 @@ fn main() {
             {
                 use webkit2gtk::{DownloadExt, NotificationExt, PermissionRequestExt, SettingsExt, UserContentManagerExt, WebContextExt, WebViewExt};
                 let dialog_app = app.handle().clone();
+                let ai_win = window.clone();
                 let _ = window.with_webview(move |webview| {
                     let wk = webview.inner();
                     if let Some(settings) = wk.settings() {
@@ -472,6 +939,30 @@ fn main() {
                                 } else {
                                     trigger_desktop_notif("WhatsApp", &text);
                                 }
+                            }
+                        });
+
+                        let ai_win_inner = ai_win.clone();
+                        let ai_app_handle = dialog_app.clone();
+                        ucm.register_script_message_handler("waai");
+                        ucm.connect_script_message_received(Some("waai"), move |_, val| {
+                            if let Some(js_val) = val.js_value() {
+                                let text = js_val.to_string();
+                                let (sender, msg) = text
+                                    .split_once("|||")
+                                    .map(|(s, m)| (s.to_string(), m.to_string()))
+                                    .unwrap_or_else(|| ("Kontak".to_string(), text));
+                                let w_eval = ai_win_inner.clone();
+                                let app_mt = ai_app_handle.clone();
+                                std::thread::spawn(move || {
+                                    let js = match ask_9router(&sender, &msg) {
+                                        Ok(reply) => format!("window.__waReceiveAiReply({}, null);", serde_json::to_string(&reply).unwrap_or_else(|_| "null".to_string())),
+                                        Err(err) => format!("window.__waReceiveAiReply(null, {});", serde_json::to_string(&err).unwrap_or_else(|_| "\"Err\"".to_string())),
+                                    };
+                                    let _ = app_mt.run_on_main_thread(move || {
+                                        let _ = w_eval.eval(&js);
+                                    });
+                                });
                             }
                         });
                     }
