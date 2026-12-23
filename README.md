@@ -1,39 +1,62 @@
-# WhatsApp Desktop for Linux (Multi-Theme)
+# WhatsApp Desktop for Linux
 
-Aplikasi klien **WhatsApp Desktop** yang ringan dan hemat RAM untuk distribusi Linux berbasis Debian/Ubuntu. Dibangun menggunakan **Rust** dan **Tauri v2**, dilengkapi fitur **Theme Switcher** kustom serta dukungan login cepat melalui pemindaian QR Code.
+**Coder: `tezzaigha`**
 
-**Coder:** [tezzaigha](https://github.com)
-
----
-
-## Fitur Utama
-
-- **Ringan & Hemat RAM:** Menggunakan engine WebKitGTK bawaan Linux tanpa membundel browser Chromium utuh (ukuran installer hanya ~3.2 MB).
-- **Multi-Theme Switcher:** Pemilih tema langsung di pojok kiri bawah layar (Terang, Gelap, Nord Frost, Dracula, Sepia Hangat).
-- **Perlindungan Media & QR Code:** Filter tema dirancang agar tidak membalikkan warna foto, video, maupun QR Code saat login.
-- **Sesi Login Otomatis:** Cukup pindai QR Code sekali saat pertama kali membuka aplikasi.
+Aplikasi klien desktop **WhatsApp** ringan, cepat, dan hemat memori untuk Linux (Debian / Ubuntu / Linux Mint) yang dibangun menggunakan **Rust** dan **Tauri v2** (`WebKitGTK`). Dirancang untuk memberikan pengalaman seperti aplikasi desktop native lengkap dengan fitur privasi, tema kustom, notifikasi sistem, serta integrasi asisten AI lokal.
 
 ---
 
-## Cara Instalasi (Debian / Ubuntu / Linux Mint / Pop!_OS)
+## ✨ Fitur Unggulan (v1.0.4)
 
-Jalankan dua perintah berikut di terminal untuk menambahkan repositori resmi dan menginstal aplikasi:
+* **~🎨 7 Pilihan Tema Kustom:** Dilengkapi pengubah tema instan di bilah atas aplikasi:
+  * **~☀️ Terang (Default)** & **|🌙 Gelap (Native)**
+  * **~✈️ Telegram Day** & **~🌌 Telegram Night** (tampilan antarmuka terinspirasi dari Telegram)
+  * **~❄️ Nord Frost**, **~🧁 Dracula**, dan **|🎜 Sepia Hangat**
+* **~🔒 Privacy Blur (`Ctrl + B`):** Memburamkan seluruh daftar kontak dan isi ruang obrolan secara instan saat berada di tempat umum atau saat berbagi layar, dan otomatis menjadi jernih saat kursor diarahkan (*hover*) atau saat mengetik pesan.
+* **~🤕 AI Companion Mode (Integrasi 9Router):** Menemani obrolan WhatsApp secara natural dan responsif seolah-olah pemilik akun sendiri yang membalas saat sedang berastirahat atau sibuk, terhubung langsung ke gateway lokal **9Router** (`http://127.0.0.1:20128`).
+* **~📞 Chat Tanpa Simpan Nomor (Direct Chat):** Membuka ruang obrolan dengan nomor baru secara langsung (otomatis mengonversi awalan `08...` menjadi `628...`) tanpa perlu menyimpannya ke kontak terlebih dahulu.
+* **~📥 Dialog Unduhan Native (`Save As`):** Mendukung pengunduhan gambar, dokumen (`.docx`, `.pdf`, dll.), dan media langsung dengan jendela pemilihan folder asli Linux.
+* **~🔔 System Tray & Notifikasi Desktop Native:** Tetap berjalan di latar belakang saat tombol tutup (`X`) ditekan dan menampilkan banner pop-up notifikasi native GNOME/Linux setiap ada pesan baru masuk.
+* **~⚡ Ringan & Hemat RAM:** Memggunakan mesin WebView bawaan Linux tanpa membundel browser Chromium berat.
+
+---
+
+## ~📦 Cara Instalasi (Debian / Ubuntu / Linux Mint)
+
+### Opsi 1: Melalui APT Repository (Direkomendasikan — Mendukung `apt upgrade`)
 
 ```bash
-curl -1sLf "https://dl.cloudsmith.io/public/tezzaigha/wa-desktop/setup.deb.sh" | sudo -E bash
-sudo apt install -y whats-app-desktop
+curl -1sLf 'https://dl.cloudsmith.io/public/tezzaigha/wa-desktop/setup.deb.sh' | sudo -E bash
+sudo apt update
+sudo apt install whats-app-desktop
 ```
 
-Setelah terpasang, buka menu aplikasi (Application Launcher) dan cari **WhatsApp Desktop**.
+### Opsi 2: Unduh Paket `.deb` Langsung dari GitHub Releases
+
+1. Buka halaman **[Releases](https://github.com/WahyudiS10/wa_desktop/releases)** di repositori ini.
+2. Unduh file **`WhatsApp Desktop_1.0.4_amd64.deb`**.
+3. Pasang melalui terminal:
+   ```bash
+   sudo apt install ./"WhatsApp Desktop_1.0.4_amd64.deb"
+   ```
 
 ---
 
-## Build dari Source Code
+## ~🛠️ Cara Build dari Source Code
+
+Pastikan **Rust (`cargo`)**, **Node.js**, dan pustaka pengembangan **WebKitGTK / Tauri** sudah terpasang di sistem Linux Anda:
 
 ```bash
-sudo apt install -y libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev build-essential pkg-config libssl-dev
-cargo install tauri-cli --version "^2.0.0"
-git clone https://github.com
+git clone https://github.com/WahyudiS10/wa_desktop.git
 cd wa_desktop
 cargo tauri build
 ```
+
+Hasil paket installer `.deb` akan tersedia di `src-tauri/target/release/bundle/deb/`.
+
+---
+
+## ~👚-‍💻 Kredit
+
+* **Coder:** `tezzaigha`
+* **Teknologi:** Rust, Tauri v2, WebKitGTK

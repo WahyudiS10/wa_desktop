@@ -1,7 +1,7 @@
 {
   "$schema": "https://tauri.app",
   "productName": "WhatsApp Desktop",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "identifier": "com.tezzaigha.wadesktop",
   "build": {
     "frontendDist": "../dist"

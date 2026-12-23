@@ -71,72 +71,106 @@ fn get_9router_key() -> String {
     String::from("9router")
 }
 
-fn ask_9router(sender: &str, message: &str) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| String::from("ClientErr"))?;
+fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
+    static HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let client = HTTP_CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    });
 
     let endpoint = ["http://", "127.0.0.1", ":20128/v1/chat/completions"].concat();
     let api_key = get_9router_key();
 
-    let payload = json!({
-        "model": "tezzaigha",
-        "stream": false,
-        "messages": [
-            {
-                "role": "system",
-                "content": "Kamu adalah tezzaigha yang sedang membalas chat WhatsApp secara langsung. Jawab dan temani lawan bicara mengobrol dengan natural, santai, ramah, dan nyambung sesuai konteks percakapan dalam bahasa Indonesia sehari-hari (gunakan kata aku/saya yang wajar). Jangan pernah menyebut bahwa kamu adalah AI, bot, asisten, atau auto-reply. Jawab singkat dan jelas layaknya chat WhatsApp biasa."
-            },
-            {
-                "role": "user",
-                "content": format!("Pengirim: {}\nPesan: {}", sender, message)
-            }
-        ],
-        "temperature": 0.6
-    });
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": format!("Kamu adalah tezzaigha yang sedang membalas chat WhatsApp pribadi dari {}. Balas dengan gaya ketikan WhatsApp asli orang Indonesia: santai, akrab, singkat (1-2 kalimat pendek saja), tidak kaku, tidak memakai bullet point atau salam formal, dan langsung nyambung menjawab pesan terakhir lawan bicara. Jangan pernah mengaku sebagai AI atau bot.", sender)
+    })];
 
-    let res = client
-        .post(&endpoint)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .json(&payload)
-        .send()
-        .map_err(|e| if e.is_timeout() { String::from("Timeout") } else { String::from("ConnErr") })?;
-
-    let code = res.status().as_u16();
-    let raw_text = res.text().map_err(|_| format!("TextErr({})", code))?;
-
-    if let Ok(data) = serde_json::from_str::<Value>(&raw_text) {
-        if let Some(ans) = data["choices"][0]["message"]["content"].as_str() {
-            let trimmed = ans.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
+    if let Ok(turns) = serde_json::from_str::<Vec<Value>>(history_json) {
+        for turn in turns {
+            if let (Some(role), Some(content)) = (turn["role"].as_str(), turn["content"].as_str()) {
+                let clean = content.trim();
+                if !clean.is_empty() {
+                    messages.push(json!({
+                        "role": role,
+                        "content": clean
+                    }));
+                }
             }
         }
     }
 
-    let mut combined = String::new();
-    for line in raw_text.lines() {
-        let clean = line.trim().strip_prefix("data:").unwrap_or(line.trim()).trim();
-        if clean.is_empty() || clean == "[DONE]" {
-            continue;
-        }
-        if let Ok(chunk) = serde_json::from_str::<Value>(clean) {
-            if let Some(part) = chunk["choices"][0]["delta"]["content"]
-                .as_str()
-                .or_else(|| chunk["choices"][0]["message"]["content"].as_str())
-            {
-                combined.push_str(part);
+    if messages.len() == 1 {
+        messages.push(json!({
+            "role": "user",
+            "content": history_json
+        }));
+    }
+
+    let fast_models = [
+        "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cf/@cf/meta/llama-3.1-8b-instruct-awq",
+        "tezzaigha"
+    ];
+    let mut last_err = String::from("Err");
+
+    for model_name in fast_models {
+        let payload = json!({
+            "model": model_name,
+            "stream": false,
+            "max_tokens": 90,
+            "messages": messages,
+            "temperature": 0.65
+        });
+
+        match client
+            .post(&endpoint)
+            .header("Authorization", format!("Bearer {}", api_key))
+            .json(&payload)
+            .send()
+        {
+            Ok(res) => {
+                let code = res.status().as_u16();
+                if let Ok(raw_text) = res.text() {
+                    if let Ok(data) = serde_json::from_str::<Value>(&raw_text) {
+                        if let Some(ans) = data["choices"][0]["message"]["content"].as_str() {
+                            let trimmed = ans.trim();
+                            if !trimmed.is_empty() {
+                                return Ok(trimmed.to_string());
+                            }
+                        }
+                    }
+                    let mut combined = String::new();
+                    for line in raw_text.lines() {
+                        let clean = line.trim().strip_prefix("data:").unwrap_or(line.trim()).trim();
+                        if clean.is_empty() || clean == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(chunk) = serde_json::from_str::<Value>(clean) {
+                            if let Some(part) = chunk["choices"][0]["delta"]["content"]
+                                .as_str()
+                                .or_else(|| chunk["choices"][0]["message"]["content"].as_str())
+                            {
+                                combined.push_str(part);
+                            }
+                        }
+                    }
+                    let final_str = combined.trim().to_string();
+                    if !final_str.is_empty() {
+                        return Ok(final_str);
+                    }
+                    last_err = format!("Empty({})", code);
+                }
+            }
+            Err(e) => {
+                last_err = if e.is_timeout() { String::from("Timeout") } else { String::from("ConnErr") };
             }
         }
     }
-
-    let final_str = combined.trim().to_string();
-    if !final_str.is_empty() {
-        Ok(final_str)
-    } else {
-        Err(format!("NoText({})", code))
-    }
+    Err(last_err)
 }
 
 const INJECT_SCRIPT: &str = r##"
@@ -221,8 +255,18 @@ const INJECT_SCRIPT: &str = r##"
         }
     }, 1500);
 
+    window.__waAiBusySince = 0;
+
+    window.__waReceiveAiErr = function(err) {
+        window.__waAiBusy = false;
+        window.__waAiBusySince = 0;
+        const b = document.getElementById("wa-ai-btn");
+        if (b && window.__waAiMode) b.textContent = "🤖 " + (err || "Err");
+    };
+
     window.__waReceiveAiReply = function(replyText, errMsg) {
         window.__waAiBusy = false;
+        window.__waAiBusySince = 0;
         const aiBtn = document.getElementById("wa-ai-btn");
         if (aiBtn && window.__waAiMode) {
             aiBtn.textContent = replyText ? "🤖 AI: ON" : ("🤖 " + (errMsg || "Gagal"));
@@ -251,20 +295,44 @@ const INJECT_SCRIPT: &str = r##"
                     bubbles: true
                 }));
             }
-        }, 450);
+        }, 150);
     };
 
-    function triggerAiForChat(sender, msgText) {
-        if (!msgText || msgText.startsWith("🤖")) return;
-        const sig = sender + "::" + msgText;
+    function isOutgoingBubble(el) {
+        if (el.closest(".message-out") || el.closest("[data-id^=\"true_\"]")) return true;
+        if (el.closest(".message-in") || el.closest("[data-id^=\"false_\"]")) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.left > (window.innerWidth * 0.55);
+    }
+
+    function cleanBubbleText(el) {
+        const copySpan = el.querySelector(".copyable-text span");
+        if (copySpan && copySpan.innerText) {
+            return copySpan.innerText.trim();
+        }
+        const raw = (el.innerText || "").trim();
+        const lines = raw.split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
+        if (lines.length > 1) {
+            const last = lines[lines.length - 1];
+            if (last.length <= 8 && (last.indexOf(":") !== -1 || last.indexOf(".") !== -1)) {
+                lines.pop();
+            }
+        }
+        return lines.join(" ").trim();
+    }
+
+    function triggerAiForChat(sender, dedupKey, payloadJson) {
+        if (!payloadJson || !dedupKey) return;
+        const sig = sender + "::" + dedupKey;
         if (window.__waRepliedSet.has(sig)) return;
         window.__waRepliedSet.add(sig);
         window.__waAiBusy = true;
+        window.__waAiBusySince = Date.now();
         const aiBtn = document.getElementById("wa-ai-btn");
         if (aiBtn) aiBtn.textContent = "🤖 AI: Mikir...";
         try {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.waai) {
-                window.webkit.messageHandlers.waai.postMessage(sender + "|||" + msgText);
+                window.webkit.messageHandlers.waai.postMessage(sender + "|||" + payloadJson);
             } else {
                 window.__waAiBusy = false;
             }
@@ -274,14 +342,20 @@ const INJECT_SCRIPT: &str = r##"
     }
 
     function scanUnreadForAi() {
-        if (!window.__waAiMode || window.__waAiBusy) return;
+        if (!window.__waAiMode) return;
+        if (window.__waAiBusy) {
+            if (window.__waAiBusySince && (Date.now() - window.__waAiBusySince) > 12000) {
+                window.__waAiBusy = false;
+                window.__waAiBusySince = 0;
+            } else {
+                return;
+            }
+        }
 
-        const rightPane = document.querySelector("[data-wa-right-pane=\"1\"]") || document.body;
-        const allRows = Array.from(rightPane.querySelectorAll("[data-pre-plain-text]"));
+        const allRows = Array.from(document.querySelectorAll("[data-pre-plain-text]"));
         if (allRows.length > 0) {
             const lastRow = allRows[allRows.length - 1];
-            const isOutgoing = lastRow.closest(".message-out") !== null;
-            if (!isOutgoing) {
+            if (!isOutgoingBubble(lastRow)) {
                 const rawMeta = lastRow.getAttribute("data-pre-plain-text") || "";
                 let sender = "Teman";
                 const closeBracket = rawMeta.indexOf("]");
@@ -289,13 +363,21 @@ const INJECT_SCRIPT: &str = r##"
                 if (closeBracket !== -1 && colonIdx > closeBracket) {
                     sender = rawMeta.slice(closeBracket + 1, colonIdx).trim() || "Teman";
                 }
-                const msgText = (lastRow.innerText || "").trim();
-                const recentContext = allRows.slice(-6).map(r => {
-                    const who = r.closest(".message-out") ? "Saya" : sender;
-                    return who + ": " + (r.innerText || "").trim();
-                }).join("\n");
-                if (msgText && !window.__waRepliedSet.has(sender + "::" + msgText)) {
-                    triggerAiForChat(sender, recentContext || msgText);
+                const lastCleanMsg = cleanBubbleText(lastRow);
+                const msgId = (lastRow.closest("[data-id]") && lastRow.closest("[data-id]").getAttribute("data-id")) || lastCleanMsg;
+                if (lastCleanMsg && !window.__waRepliedSet.has(sender + "::" + msgId)) {
+                    const turns = [];
+                    for (const r of allRows.slice(-8)) {
+                        const txt = cleanBubbleText(r);
+                        if (!txt) continue;
+                        const role = isOutgoingBubble(r) ? "assistant" : "user";
+                        if (turns.length > 0 && turns[turns.length - 1].role === role) {
+                            turns[turns.length - 1].content += "\n" + txt;
+                        } else {
+                            turns.push({ role: role, content: txt });
+                        }
+                    }
+                    triggerAiForChat(sender, msgId, JSON.stringify(turns));
                     return;
                 }
             }
@@ -311,8 +393,7 @@ const INJECT_SCRIPT: &str = r##"
             const textLines = (row.innerText || "").split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
             const sender = textLines[0] || "Teman";
             const preview = textLines.slice(1).join(" ");
-            const sig = sender + "::" + preview;
-            if (window.__waRepliedSet.has(sig)) continue;
+            if (window.__waRepliedSet.has(sender + "::" + preview)) continue;
 
             const targets = [
                 row.querySelector("span[title]"),
@@ -334,10 +415,6 @@ const INJECT_SCRIPT: &str = r##"
                     }));
                 });
             }
-
-            setTimeout(() => {
-                triggerAiForChat(sender, preview);
-            }, 1000);
             break;
         }
     }
