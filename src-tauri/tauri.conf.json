@@ -1,0 +1,47 @@
+{
+  "$schema": "https://tauri.app",
+  "productName": "WhatsApp Desktop",
+  "version": "0.1.0",
+  "identifier": "com.tezzaigha.wadesktop",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "title": "WhatsApp - Coder: tezzaigha",
+        "width": 1150,
+        "height": 780,
+        "minWidth": 800,
+        "minHeight": 600,
+        "url": "https://web.whatsapp.com",
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb"
+    ],
+    "shortDescription": "WhatsApp Desktop Client with Custom Themes - Coder: tezzaigha",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ]
+      }
+    }
+  }
+}
