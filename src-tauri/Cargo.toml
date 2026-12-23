@@ -1,10 +1,18 @@
 [package]
 name = "wa-desktop"
-version = "0.1.0"
+version = "0.2.5"
 edition = "2021"
+authors = ["tezzaigha"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-dialog = "2"
+dirs = "5"
+open = "5"
+base64 = "0.22"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.0"

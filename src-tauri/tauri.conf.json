@@ -1,24 +1,14 @@
 {
   "$schema": "https://tauri.app",
   "productName": "WhatsApp Desktop",
-  "version": "0.1.0",
+  "version": "0.2.5",
   "identifier": "com.tezzaigha.wadesktop",
   "build": {
     "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": false,
-    "windows": [
-      {
-        "title": "WhatsApp - Coder: tezzaigha",
-        "width": 1150,
-        "height": 780,
-        "minWidth": 800,
-        "minHeight": 600,
-        "url": "https://web.whatsapp.com",
-        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
