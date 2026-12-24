@@ -1,0 +1,4 @@
+/src-tauri/target/
+*.deb
+*.AppImage
+src-tauri/
