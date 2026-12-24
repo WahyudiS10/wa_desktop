@@ -1113,6 +1113,31 @@ const INJECT_SCRIPT: &str = r##"
             container.appendChild(blurBtn);
             applyPrivacyBlur(window.__waBlurMode);
 
+            if (!document.getElementById("wa-blur-btn")) {
+                const blurBtn = document.createElement("button");
+                blurBtn.id = "wa-blur-btn";
+                blurBtn.type = "button";
+                blurBtn.textContent = window.__waBlurMode ? "🔒 Blur: ON" : "🔓 Blur: OFF";
+                Object.assign(blurBtn.style, {
+                    background: window.__waBlurMode ? "#25d366" : "#374151",
+                    color: window.__waBlurMode ? "#111111" : "#ffffff",
+                    border: "none",
+                    borderRadius: "6px",
+                    padding: "4px 10px",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    fontWeight: "bold",
+                    whiteSpace: "nowrap"
+                });
+                blurBtn.addEventListener("click", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    applyPrivacyBlur(!window.__waBlurMode);
+                });
+                container.appendChild(blurBtn);
+                applyPrivacyBlur(window.__waBlurMode);
+            }
+
             const aiBtn = document.createElement("button");
             aiBtn.id = "wa-ai-btn";
             aiBtn.type = "button";
