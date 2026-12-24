@@ -1,6 +1,6 @@
 [package]
 name = "wa-desktop"
-version = "1.0.1"
+version = "1.3.4"
 edition = "2021"
 authors = ["tezzaigha"]
 

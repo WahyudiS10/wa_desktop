@@ -71,7 +71,127 @@ fn get_9router_key() -> String {
     String::from("9router")
 }
 
-fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn fetch_factual_context(client: &reqwest::blocking::Client, combined_user_query: &str) -> String {
+    let lower = combined_user_query
+        .to_lowercase()
+        .replace("indo esia", "indonesia")
+        .replace("indoesia", "indonesia");
+    let mut query = String::new();
+
+    if let Some(pos) = combined_user_query.find("http://").or_else(|| combined_user_query.find("https://")) {
+        let url_part = combined_user_query[pos..].split_whitespace().next().unwrap_or("");
+        if let Some(q_idx) = url_part.find("q=") {
+            query = url_part[q_idx + 2..].split('&').next().unwrap_or("").replace('+', " ");
+        } else if !url_part.is_empty() {
+            if let Ok(resp) = client.get(url_part).header("User-Agent", "Mozilla/5.0").send() {
+                if let Ok(html) = resp.text() {
+                    let clean: String = html
+                        .split('<')
+                        .filter_map(|chunk| chunk.split_once('>').map(|(_, txt)| txt.trim()))
+                        .filter(|txt| !txt.is_empty() && !txt.contains('{') && !txt.contains(';'))
+                        .take(25)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !clean.is_empty() {
+                        return clean.chars().take(700).collect();
+                    }
+                }
+            }
+        }
+    }
+
+    if query.is_empty() {
+        let stop_words = [
+            "apa", "itu", "yang", "dari", "mana", "coba", "baca", "hasil", "link", "yg", "kamu",
+            "berikan", "dan", "sampaikan", "ke", "saya", "aku", "dong", "nih", "sih", "ya", "salah",
+            "referensi", "dapat", "hahaha", "haha", "tolong", "jelaskan", "tentang", "dimana",
+            "dimakah", "sebenarnya", "maksud", "bro", "aja", "mau", "tanya", "lain", "sekarang",
+        ];
+        let keywords: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !stop_words.contains(w))
+            .collect();
+        if !keywords.is_empty() {
+            query = keywords.join(" ");
+        }
+    }
+
+    if query.is_empty() {
+        return String::new();
+    }
+
+    let encoded_q = url_encode_simple(&query);
+    let mut results = Vec::new();
+
+    let ddg_url = ["https://", "duckduckgo.com", "/lite/?q=", &encoded_q].concat();
+    if let Ok(resp) = client
+        .get(&ddg_url)
+        .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+        .send()
+    {
+        if let Ok(html) = resp.text() {
+            for part in html.split("result-snippet").skip(1).take(3) {
+                if let Some((_, after_gt)) = part.split_once('>') {
+                    if let Some((raw_snip, _)) = after_gt.split_once("</td>") {
+                        let clean: String = raw_snip
+                            .split('<')
+                            .filter_map(|c| c.split_once('>').map(|(_, x)| x).or(Some(c)))
+                            .collect::<String>()
+                            .replace("&quot;", "")
+                            .replace("&amp;", "&")
+                            .trim()
+                            .to_string();
+                        if !clean.is_empty() {
+                            results.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        let wiki_url = [
+            "https://",
+            "id.wikipedia.org",
+            "/w/api.php?action=query&list=search&srsearch=",
+            &encoded_q,
+            "&format=json&srlimit=3",
+        ]
+        .concat();
+        if let Ok(resp) = client.get(&wiki_url).header("User-Agent", "wa-desktop/1.3.3").send() {
+            if let Ok(val) = resp.json::<Value>() {
+                if let Some(arr) = val["query"]["search"].as_array() {
+                    for item in arr {
+                        if let (Some(title), Some(snip)) = (item["title"].as_str(), item["snippet"].as_str()) {
+                            let clean_snip: String = snip
+                                .split('<')
+                                .filter_map(|c| c.split_once('>').map(|(_, x)| x).or(Some(c)))
+                                .collect();
+                            results.push(format!("{}: {}", title, clean_snip));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results.join(" | ").chars().take(900).collect()
+}
+
+fn ask_9router(sender: &str, history_json: &str, image_data_url: Option<&str>, is_voice: bool) -> Result<String, String> {
     static HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     let client = HTTP_CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
@@ -81,15 +201,48 @@ fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
             .unwrap_or_else(|_| reqwest::blocking::Client::new())
     });
 
-    let endpoint = ["http://", "127.0.0.1", ":20128/v1/chat/completions"].concat();
+    let endpoint = ["http://", "127.0.0.1", ":20128", "/v1/chat/completions"].concat();
     let api_key = get_9router_key();
+
+    let mut user_msgs = Vec::new();
+    if let Ok(turns) = serde_json::from_str::<Vec<Value>>(history_json) {
+        for turn in turns.iter().rev() {
+            if turn["role"].as_str() == Some("user") {
+                if let Some(c) = turn["content"].as_str() {
+                    user_msgs.push(c.to_string());
+                    if user_msgs.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    user_msgs.reverse();
+    let last_user_text = user_msgs.join(" ");
+    let web_fact = fetch_factual_context(client, &last_user_text);
+    let fact_addon = if web_fact.is_empty() {
+        String::new()
+    } else {
+        format!(" Referensi fakta nyata dari Wikipedia/web terkait pertanyaan ini (WAJIB jadikan acuan akurat, jangan mengarang): [{}].", web_fact)
+    };
 
     let mut messages = vec![json!({
         "role": "system",
-        "content": format!("Kamu adalah tezzaigha yang sedang membalas chat WhatsApp pribadi dari {}. Balas dengan gaya ketikan WhatsApp asli orang Indonesia: santai, akrab, singkat (1-2 kalimat pendek saja), tidak kaku, tidak memakai bullet point atau salam formal, dan langsung nyambung menjawab pesan terakhir lawan bicara. Jangan pernah mengaku sebagai AI atau bot.", sender)
+        "content": format!(
+            "Kamu adalah tezzaigha yang sedang membalas chat WhatsApp pribadi dari {}. Balas dengan gaya ketikan WhatsApp asli orang Indonesia: santai, akrab, singkat (1-2 kalimat pendek saja), tidak kaku, tidak memakai bullet point atau salam formal, dan langsung nyambung menjawab pesan atau gambar terakhir dari lawan bicara. DILARANG KERAS mengarang nama kota/provinsi jika tidak ada di referensi web di atas; jika referensi kosong, bilang saja belum sempat cek. Gunakan gaya bahasa lisan yang natural dan mengalir jika sedang mengirim pesan suara, atau emoji yang pas jika teks. Jangan pernah mengaku sebagai AI atau bot.{}",
+            sender, fact_addon
+        )
     })];
 
-    if let Ok(turns) = serde_json::from_str::<Vec<Value>>(history_json) {
+    if let Some(img_url) = image_data_url {
+        let mut cap = String::from("Lihat gambar ini dan tanggapi singkat dan santai.");
+        if let Ok(turns) = serde_json::from_str::<Vec<Value>>(history_json) {
+            if let Some(last) = turns.last().and_then(|v| v["content"].as_str()) {
+                if !last.trim().is_empty() { cap = format!("Pengirim mengirim gambar dengan caption: {}. Lihat gambarnya dan jawab langsung.", last.trim()); }
+            }
+        }
+        messages.push(json!({"role": "user", "content": [{"type": "text", "text": cap}, {"type": "image_url", "image_url": {"url": img_url}}]}));
+    } else if let Ok(turns) = serde_json::from_str::<Vec<Value>>(history_json) {
         for turn in turns {
             if let (Some(role), Some(content)) = (turn["role"].as_str(), turn["content"].as_str()) {
                 let clean = content.trim();
@@ -111,7 +264,7 @@ fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
     }
 
     let fast_models = [
-        "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        if image_data_url.is_some() { "cf/@cf/google/gemma-4-26b-a4b-it" } else { "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
         "cf/@cf/meta/llama-3.1-8b-instruct-awq",
         "tezzaigha"
     ];
@@ -137,7 +290,7 @@ fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
                 if let Ok(raw_text) = res.text() {
                     if let Ok(data) = serde_json::from_str::<Value>(&raw_text) {
                         if let Some(ans) = data["choices"][0]["message"]["content"].as_str() {
-                            let trimmed = ans.trim();
+                            let trimmed = ans.trim(); if trimmed.starts_with("Here's a thinking") || trimmed.starts_with("Thinking Process:") { continue; }
                             if !trimmed.is_empty() {
                                 return Ok(trimmed.to_string());
                             }
@@ -171,6 +324,73 @@ fn ask_9router(sender: &str, history_json: &str) -> Result<String, String> {
         }
     }
     Err(last_err)
+}
+
+fn clean_text_for_speech(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, ',' | '.' | '?' | '!' | '-'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn prepare_tts_virtual_mic(text: &str) -> Result<(String, u64), String> {
+    let clean_speech = clean_text_for_speech(text);
+    if clean_speech.is_empty() {
+        return Err(String::from("EmptySpeech"));
+    }
+
+    let home = dirs::home_dir().ok_or("NoHome")?;
+    let edge_bin = home.join(".local/bin/edge-tts");
+    let edge_cmd = if edge_bin.exists() { edge_bin.to_string_lossy().to_string() } else { String::from("edge-tts") };
+    let mp3_path = "/tmp/wa_ai_reply.mp3";
+    let wav_path = "/tmp/wa_ai_reply.wav";
+    let _ = fs::remove_file(mp3_path);
+    let _ = fs::remove_file(wav_path);
+
+    let st = Command::new(&edge_cmd)
+        .args(["--voice", "id-ID-ArdiNeural", "--rate=+18%", "--text", &clean_speech, "--write-media", mp3_path])
+        .status()
+        .map_err(|_| String::from("EdgeTtsErr"))?;
+    if !st.success() { return Err(String::from("TtsFail")); }
+
+    let _ = Command::new("ffmpeg")
+        .args(["-y", "-i", mp3_path, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", wav_path])
+        .output();
+
+    let sources_out = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    if !sources_out.contains("wa_mic_source") {
+        let _ = Command::new("pactl")
+            .args(["load-module", "module-null-sink", "sink_name=wa_virtual_mic", "sink_properties=device.description=WhatsApp_Virtual_Sink"])
+            .output();
+        let _ = Command::new("pactl")
+            .args(["load-module", "module-remap-source", "master=wa_virtual_mic.monitor", "source_name=wa_mic_source", "source_properties=device.description=WhatsApp_AI_Mic"])
+            .output();
+    }
+    let _ = Command::new("pactl")
+        .args(["set-default-source", "wa_mic_source"])
+        .output();
+
+    let wav_bytes = fs::metadata(wav_path).map(|m| m.len()).unwrap_or(192000);
+    let audio_ms = ((wav_bytes.saturating_sub(44)) * 1000 / 96000).max(1200);
+    let total_wait_ms = audio_ms + 550;
+    Ok((String::from(wav_path), total_wait_ms))
+}
+
+fn play_wav_to_mic_async(wav_path: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = Command::new("paplay")
+            .arg("--device=wa_virtual_mic")
+            .arg(&wav_path)
+            .status();
+    });
 }
 
 const INJECT_SCRIPT: &str = r##"
@@ -256,6 +476,70 @@ const INJECT_SCRIPT: &str = r##"
     }, 1500);
 
     window.__waAiBusySince = 0;
+    window.__waVoiceMode = localStorage.getItem("custom_wa_voice") === "1";
+    window.__waLastImg = "";
+    window.__waReceiveAiMicVn = function(durationMs, fallbackText) {
+        window.__waAiBusy = false;
+        window.__waAiBusySince = 0;
+        const aiBtn = document.getElementById("wa-ai-btn");
+        if (aiBtn && window.__waAiMode) aiBtn.textContent = "🎙️ Rekam VN...";
+
+        const micIcon = document.querySelector("footer span[data-icon='ptt']")
+            || document.querySelector("footer span[data-icon='mic']")
+            || document.querySelector("footer button[aria-label*='Pesan suara']")
+            || document.querySelector("footer button[aria-label*='Voice message']");
+        const micBtn = micIcon ? (micIcon.closest("button") || micIcon) : null;
+
+        if (!micBtn) {
+            if (fallbackText) window.__waReceiveAiReply(fallbackText, null);
+            return;
+        }
+
+        ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(ev => {
+            micBtn.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window }));
+        });
+
+        setTimeout(() => {
+            const sendIcon = document.querySelector("footer span[data-icon='wds-ic-send-filled']")
+                || document.querySelector("footer span[data-icon='send']")
+                || document.querySelector("footer button[aria-label*='Kirim']")
+                || document.querySelector("footer button[aria-label*='Send']");
+            if (sendIcon) {
+                const sb = sendIcon.closest("button") || sendIcon;
+                sb.click();
+            }
+            if (aiBtn && window.__waAiMode) aiBtn.textContent = "🤖 AI: ON";
+        }, durationMs || 3200);
+    };
+
+    function extractImgFromBubble(el) {
+        if (!el) return "";
+        const searchRoots = [];
+        let cur = el;
+        for (let i = 0; i < 6 && cur; i++) {
+            searchRoots.push(cur);
+            if (cur.previousElementSibling) searchRoots.push(cur.previousElementSibling);
+            cur = cur.parentElement;
+        }
+        for (const root of searchRoots) {
+            for (const img of root.querySelectorAll("img")) {
+                if (!img.complete || img.naturalWidth < 120 || img.naturalHeight < 120) continue;
+                if (img.alt && img.alt.length <= 6) continue;
+                const src = img.src || "";
+                if (!src.startsWith("blob:") && !src.startsWith("data:")) continue;
+                try {
+                    const c = document.createElement("canvas");
+                    const sc = Math.min(1, 512 / Math.max(img.naturalWidth, img.naturalHeight));
+                    c.width = Math.round(img.naturalWidth * sc);
+                    c.height = Math.round(img.naturalHeight * sc);
+                    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+                    const u = c.toDataURL("image/jpeg", 0.82);
+                    if (u && u.length > 300) return u;
+                } catch (e) {}
+            }
+        }
+        return "";
+    }
 
     window.__waReceiveAiErr = function(err) {
         window.__waAiBusy = false;
@@ -283,7 +567,7 @@ const INJECT_SCRIPT: &str = r##"
         setTimeout(() => {
             const sendBtn = document.querySelector("footer button[aria-label*=\"Kirim\"]")
                 || document.querySelector("footer button[aria-label*=\"Send\"]")
-                || (document.querySelector("footer span[data-icon=\"send\"]") && document.querySelector("footer span[data-icon=\"send\"]").closest("button"));
+                || ((document.querySelector("footer span[data-icon=\"wds-ic-send-filled\"]") || document.querySelector("footer span[data-icon=\"send\"]")) && (document.querySelector("footer span[data-icon=\"wds-ic-send-filled\"]") || document.querySelector("footer span[data-icon=\"send\"]")).closest("button"));
             if (sendBtn) {
                 sendBtn.click();
             } else {
@@ -306,7 +590,7 @@ const INJECT_SCRIPT: &str = r##"
     }
 
     function cleanBubbleText(el) {
-        const copySpan = el.querySelector(".copyable-text span");
+        const cl = el.cloneNode(true); cl.querySelectorAll("img").forEach(i => { if (i.alt && i.alt.length <= 6) i.replaceWith(document.createTextNode(i.alt)); }); const copySpan = cl.querySelector(".copyable-text span");
         if (copySpan && copySpan.innerText) {
             return copySpan.innerText.trim();
         }
@@ -329,10 +613,10 @@ const INJECT_SCRIPT: &str = r##"
         window.__waAiBusy = true;
         window.__waAiBusySince = Date.now();
         const aiBtn = document.getElementById("wa-ai-btn");
-        if (aiBtn) aiBtn.textContent = "🤖 AI: Mikir...";
+        if (aiBtn) aiBtn.textContent = window.__waLastImg ? "👁️ Lihat Foto..." : "🤖 AI: Mikir...";
         try {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.waai) {
-                window.webkit.messageHandlers.waai.postMessage(sender + "|||" + payloadJson);
+                const vbEl2 = document.getElementById("wa-voice-btn"); const isVn2 = window.__waVoiceMode || (vbEl2 && vbEl2.textContent.includes("VN")); const mf = isVn2 ? "VOICE" : "TEXT"; window.webkit.messageHandlers.waai.postMessage(sender + "|||" + mf + "|||" + (window.__waLastImg || "") + "|||" + payloadJson);
             } else {
                 window.__waAiBusy = false;
             }
@@ -352,7 +636,16 @@ const INJECT_SCRIPT: &str = r##"
             }
         }
 
-        const allRows = Array.from(document.querySelectorAll("[data-pre-plain-text]"));
+        let allRows = Array.from(document.querySelectorAll("[data-pre-plain-text]"));
+        if (allRows.length === 0) {
+            const ps = document.getElementById("pane-side");
+            const sr = ps ? ps.getBoundingClientRect().right : 360;
+            allRows = Array.from(document.querySelectorAll("span[dir='ltr'], span[dir='auto']")).filter(s => {
+                if (s.closest("#wa-theme-switcher") || s.closest("header") || s.closest("footer")) return false;
+                const rc = s.getBoundingClientRect();
+                return rc.left > sr + 15 && rc.top > 68 && rc.bottom < window.innerHeight - 55 && rc.height >= 12;
+            }).map(s => s.parentElement || s);
+        }
         if (allRows.length > 0) {
             const lastRow = allRows[allRows.length - 1];
             if (!isOutgoingBubble(lastRow)) {
@@ -363,7 +656,7 @@ const INJECT_SCRIPT: &str = r##"
                 if (closeBracket !== -1 && colonIdx > closeBracket) {
                     sender = rawMeta.slice(closeBracket + 1, colonIdx).trim() || "Teman";
                 }
-                const lastCleanMsg = cleanBubbleText(lastRow);
+                window.__waLastImg = extractImgFromBubble(lastRow); const lastCleanMsg = cleanBubbleText(lastRow) || (window.__waLastImg ? "[Gambar]" : "");
                 const msgId = (lastRow.closest("[data-id]") && lastRow.closest("[data-id]").getAttribute("data-id")) || lastCleanMsg;
                 if (lastCleanMsg && !window.__waRepliedSet.has(sender + "::" + msgId)) {
                     const turns = [];
@@ -845,6 +1138,19 @@ const INJECT_SCRIPT: &str = r##"
                 aiBtn.style.setProperty("color", window.__waAiMode ? "#111111" : "#ffffff", "important");
             });
             container.appendChild(aiBtn);
+            const vBtn = document.createElement("button");
+            vBtn.id = "wa-voice-btn";
+            vBtn.type = "button";
+            vBtn.textContent = window.__waVoiceMode ? "🎙️ VN" : "💬 Teks";
+            Object.assign(vBtn.style, { background: window.__waVoiceMode ? "#3b82f6" : "#374151", color: "#fff", border: "none", borderRadius: "6px", padding: "4px 8px", cursor: "pointer", fontSize: "11px", fontWeight: "bold", whiteSpace: "nowrap" });
+            vBtn.addEventListener("click", (e) => {
+                e.preventDefault(); e.stopPropagation();
+                window.__waVoiceMode = !window.__waVoiceMode;
+                localStorage.setItem("custom_wa_voice", window.__waVoiceMode ? "1" : "0");
+                vBtn.textContent = window.__waVoiceMode ? "🎙️ VN" : "💬 Teks";
+                vBtn.style.setProperty("background", window.__waVoiceMode ? "#3b82f6" : "#374151", "important");
+            });
+            container.appendChild(vBtn);
 
             const directBtn = document.createElement("button");
             directBtn.id = "wa-direct-btn";
@@ -1025,20 +1331,32 @@ fn main() {
                         ucm.connect_script_message_received(Some("waai"), move |_, val| {
                             if let Some(js_val) = val.js_value() {
                                 let text = js_val.to_string();
-                                let (sender, msg) = text
-                                    .split_once("|||")
-                                    .map(|(s, m)| (s.to_string(), m.to_string()))
-                                    .unwrap_or_else(|| ("Kontak".to_string(), text));
+                                let parts: Vec<&str> = text.splitn(4, "|||").collect();
+                                let sender = parts.first().copied().unwrap_or("Teman").to_string();
+                                let mode = parts.get(1).copied().unwrap_or("TEXT").to_string();
+                                let img_raw = parts.get(2).copied().unwrap_or("").to_string();
+                                let history = parts.get(3).copied().unwrap_or("").to_string();
                                 let w_eval = ai_win_inner.clone();
                                 let app_mt = ai_app_handle.clone();
                                 std::thread::spawn(move || {
-                                    let js = match ask_9router(&sender, &msg) {
-                                        Ok(reply) => format!("window.__waReceiveAiReply({}, null);", serde_json::to_string(&reply).unwrap_or_else(|_| "null".to_string())),
-                                        Err(err) => format!("window.__waReceiveAiReply(null, {});", serde_json::to_string(&err).unwrap_or_else(|_| "\"Err\"".to_string())),
+                                    let img_opt = if img_raw.starts_with("data:image/") { Some(img_raw.as_str()) } else { None };
+                                    let js = match ask_9router(&sender, &history, img_opt, mode == "VOICE") {
+                                        Ok(reply) => {
+                                            if mode == "VOICE" {
+                                                match prepare_tts_virtual_mic(&reply) {
+                                                    Ok((wav_p, dur_ms)) => {
+                                                        play_wav_to_mic_async(wav_p);
+                                                        format!("window.__waReceiveAiMicVn({}, {});", dur_ms, serde_json::to_string(&reply).unwrap_or_default())
+                                                    }
+                                                    Err(_) => format!("window.__waReceiveAiReply({}, null);", serde_json::to_string(&reply).unwrap_or_default())
+                                                }
+                                            } else {
+                                                format!("window.__waReceiveAiReply({}, null);", serde_json::to_string(&reply).unwrap_or_default())
+                                            }
+                                        }
+                                        Err(err) => format!("window.__waReceiveAiReply(null, {});", serde_json::to_string(&err).unwrap_or_default())
                                     };
-                                    let _ = app_mt.run_on_main_thread(move || {
-                                        let _ = w_eval.eval(&js);
-                                    });
+                                    let _ = app_mt.run_on_main_thread(move || { let _ = w_eval.eval(&js); });
                                 });
                             }
                         });
